@@ -1,0 +1,113 @@
+name: ple-pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Dev task id
+        default: engineers-estimate-check
+        required: true
+      mode:
+        description: build-only (download + image build) or full (also run + grade)
+        type: choice
+        options: [build-only, full]
+        default: build-only
+
+permissions:
+  contents: read
+
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Clone official PLE kit
+        run: git clone --depth 1 https://github.com/google-research/ple ple
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv tool install harbor==0.20.0 --with websockets
+          harbor --version || true
+
+      - name: Download pilot task from HF dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TASK: ${{ inputs.task }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cd ple && uv run python -c "
+          import os
+          from huggingface_hub import snapshot_download
+          snapshot_download(repo_id='google/physical-engineerings-last-exam',
+                            repo_type='dataset', local_dir='../task-dl',
+                            token=os.environ['HF_TOKEN'],
+                            allow_patterns=[f\"tasks/{os.environ['TASK']}/**\"],
+                            max_workers=2)
+          print('DL_DONE')"
+          du -sh ../task-dl/tasks/"$TASK"
+          ls ../task-dl/tasks/"$TASK"
+
+      - name: Prebuild task image (cold build, disk check)
+        env:
+          TASK: ${{ inputs.task }}
+        run: |
+          time python3 scripts/prebuild_task.py "task-dl/tasks/$TASK"
+          docker system df
+          df -h /
+
+      - name: Start Gemini translation proxy
+        if: inputs.mode == 'full'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GPROXY_MODEL: gemini-3.5-flash-lite
+          GPROXY_LOG: ${{ github.workspace }}/gproxy.log
+        run: |
+          nohup python3 proxy/gemini_proxy.py > proxy.out 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:4000/stats && break || sleep 1
+          done
+          echo
+
+      - name: Run pilot task
+        if: inputs.mode == 'full'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TASK: ${{ inputs.task }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          git -C entry init -q
+          git -C entry config user.email pilot@example.com
+          git -C entry config user.name pilot
+          git -C entry add -A && git -C entry commit -qm entry
+          printf 'MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=pilot-local-key\nHF_TOKEN=%s\n' "$HF_TOKEN" > ple/local.env
+          cd ple && timeout 2700 uv run python eval/run.py ../entry \
+            --tasks "$TASK" --trials 1 --attempts 1 --no-export \
+            --env-file local.env --tasks-dir ../task-dl/tasks \
+            --out "../runs/$TASK" || echo "eval exit=$?"
+          curl -s http://127.0.0.1:4000/stats | tee ../stats.json; echo
+          df -h /
+          cat "../runs/$TASK/results.json" || true
+
+      - name: Upload results
+        if: always() && inputs.mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pilot-${{ inputs.task }}
+          path: |
+            runs/
+            stats.json
+            gproxy.log
+          if-no-files-found: ignore

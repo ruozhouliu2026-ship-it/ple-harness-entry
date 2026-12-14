@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+runs/
+task-dl/
+ple/
+*.env
+gproxy.log
+stats.json
