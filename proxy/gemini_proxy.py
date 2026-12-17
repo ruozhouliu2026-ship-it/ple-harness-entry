@@ -19,6 +19,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = os.environ.get("GPROXY_MODEL", "gemini-flash-lite-latest")
+# Judge requests (kit asks for claude-opus-5-5*) always route to JUDGE_MODEL
+# so cross-model comparisons vary only the agent model, not the grader.
+JUDGE_MODEL = os.environ.get("GPROXY_JUDGE_MODEL", "gemini-3.5-flash-lite")
 KEY = os.environ.get("GEMINI_API_KEY", "")
 LOG = os.environ.get("GPROXY_LOG", "gproxy.log")
 STATS = {
@@ -195,9 +198,9 @@ def to_gemini(body):
     return req
 
 
-def call_gemini(req):
+def call_gemini(req, model=None):
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{MODEL}:generateContent?key={KEY}")
+           f"{model or MODEL}:generateContent?key={KEY}")
     data = json.dumps(req).encode()
     request = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"},
@@ -266,7 +269,7 @@ def _retry_delay(gresp):
     return None
 
 
-def call_gemini_limited(req):
+def call_gemini_limited(req, model=None):
     """Rate-limited upstream call with backoff on 429/503/500.
 
     Retrying here means the harness sees one slow success instead of a
@@ -278,7 +281,7 @@ def call_gemini_limited(req):
         if waited:
             bump(waited_s=int(waited))
             log(f"RATEWAIT {waited:.0f}s est_prompt={est}")
-        status, gresp = call_gemini(req)
+        status, gresp = call_gemini(req, model)
         attempt = 0
         while status in (429, 503, 500) and attempt < 6:
             attempt += 1
@@ -298,7 +301,7 @@ def call_gemini_limited(req):
             # The retry resends the same prompt; charge the bucket again so
             # sustained retries stay inside the per-minute budget.
             BUCKET.acquire(est)
-            status, gresp = call_gemini(req)
+            status, gresp = call_gemini(req, model)
         return status, gresp
 
 
@@ -379,6 +382,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 snap = dict(STATS)
             snap["model"] = MODEL
+            snap["judge_model"] = JUDGE_MODEL
             snap["bucket_tokens"] = round(BUCKET.tokens)
             snap["bucket_capacity"] = BUCKET.capacity
             snap["uptime_s"] = round(time.time() - snap.pop("started_at"), 1)
@@ -400,7 +404,9 @@ class Handler(BaseHTTPRequestHandler):
         bump(requests=1)
         t0 = time.time()
         req = to_gemini(body)
-        status, gresp = call_gemini_limited(req)
+        req_model = (body.get("model") or "").lower()
+        upstream = JUDGE_MODEL if ("judge" in req_model or "claude" in req_model) else MODEL
+        status, gresp = call_gemini_limited(req, upstream)
         dt = time.time() - t0
         if status != 200:
             bump(errors=1)

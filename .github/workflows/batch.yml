@@ -7,6 +7,10 @@ on:
         description: Comma-separated dev task ids (one matrix job per task)
         required: true
         default: footing-settlement-verification,emergency-spillway-check,fire-solve-convergence,les-mesh-resolution,fill-compaction-acceptance,permission-to-operate-memo,frame-extension-method,heat-rejection-life-cycle-cost
+      model:
+        description: Agent model upstream name (judge stays gemini-3.5-flash-lite)
+        required: false
+        default: gemini-3.5-flash-lite
 
 permissions:
   contents: read
@@ -91,7 +95,8 @@ jobs:
       - name: Start Gemini translation proxy
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GPROXY_MODEL: gemini-3.5-flash-lite
+          GPROXY_MODEL: ${{ inputs.model }}
+          GPROXY_JUDGE_MODEL: gemini-3.5-flash-lite
           GPROXY_LOG: ${{ github.workspace }}/gproxy.log
         run: |
           nohup python3 proxy/gemini_proxy.py > proxy.out 2>&1 &
@@ -123,7 +128,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: batch-${{ matrix.task }}
+          name: batch-${{ matrix.task }}-${{ inputs.model }}
           path: |
             runs/
             stats.json
